@@ -88,7 +88,7 @@ cp .env.example .env    # mindestens ADMIN_PASSWORD setzen
 docker compose up -d --build
 ```
 
-Dann `http://localhost:3000` öffnen. Hinweis: Versendet wird nur, solange der Rechner läuft.
+Dann `http://localhost:3000` öffnen.
 
 ### C) Ohne Docker (Node.js ≥ 22.12)
 
@@ -98,6 +98,8 @@ npm ci
 npm run build
 npm start               # http://localhost:3000
 ```
+
+**Betrieb auf dem eigenen Rechner (B und C):** Versendet wird nur, solange der Rechner läuft und nicht im Ruhezustand ist. Nach dem Einschalten oder Aufwachen prüft die Plattform zuerst die Posteingänge und schickt erst danach Nachfass-Mails. Wer geantwortet hat, während der Rechner aus war, bekommt also keine Nachfass-Mail mehr. Liegengebliebene Mails werden innerhalb der Tageslimits nachgeholt, die Kampagne dauert dann etwas länger.
 
 ## Einrichtung in vier Schritten
 
@@ -209,6 +211,8 @@ Fehlt einem Kontakt eine Angabe ohne Ersatztext, wird er übersprungen und marki
 **Es wird nichts verschickt** – Läuft die Kampagne (Status „Läuft“)? Liegt die aktuelle Uhrzeit im Versandfenster und ist heute ein Versandtag? Ist das Tageslimit des Postfachs erreicht (*Postfächer*)? Warten KI-Einstiege noch auf Freigabe? Neue Postfächer starten jeden Tag mit einem kleinen, zufälligen Versatz nach Fensterbeginn.
 
 **Mails landen im Spam** – *Zustellbarkeit* prüfen (alles grün?), Menge je Postfach senken, Spam-Check im Editor beachten, Links im Erstkontakt weglassen, Google Postmaster Tools beobachten.
+
+**Nachfass-Mails werden nicht verschickt** – Nachfass-Mails gehen erst raus, wenn der Posteingang des Postfachs in den letzten zehn Minuten erfolgreich geprüft wurde, nach einem Neustart frühestens nach dem ersten Abruf. So bekommt niemand eine Nachfass-Mail, dessen Antwort noch ungelesen im Posteingang liegt. Zeigt das Postfach unter *Postfächer* „Posteingang nicht erreichbar“, beheben Sie den Fehler (meist Zugangsdaten, oder IMAP ist im Postfach abgeschaltet). Danach laufen die Nachfass-Mails von selbst weiter. Erstkontakte sind nicht betroffen.
 
 **Antworten werden nicht erkannt** – Unter *Postfächer* muss „Posteingang prüfen (IMAP)“ aktiv sein und darf keinen Fehler zeigen. Der Posteingang wird alle drei Minuten abgerufen (oder sofort über *Antworten → Jetzt prüfen*). Erkannt werden nur Antworten von Kontakten Ihrer Kampagnen. Andere Mails werden nicht gespeichert.
 

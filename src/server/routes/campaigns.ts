@@ -142,7 +142,7 @@ function sampleMailbox(ctx: AppContext): MailboxRow {
     imap_host: "", imap_port: 0, imap_security: "ssl", username: "", secret_enc: "", daily_limit: 30, warmup_enabled: 0, warmup_start: 5,
     warmup_step: 2, warmup_started_at: 0, signature: ["Max Mustermann", s.companyName].filter(Boolean).join("\n"), status: "active", last_error: null,
     last_error_at: null, consecutive_failures: 0, paused_until: null, next_available_at: 0, imap_enabled: 0, imap_uidvalidity: null,
-    imap_last_uid: 0, imap_last_poll_at: null, imap_error: null, created_at: 0,
+    imap_last_uid: 0, imap_last_poll_at: null, imap_last_success_at: null, imap_error: null, created_at: 0,
   };
 }
 

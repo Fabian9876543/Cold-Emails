@@ -31,6 +31,8 @@ export interface MailboxRow {
   imap_uidvalidity: string | null;
   imap_last_uid: number;
   imap_last_poll_at: number | null;
+  /** Letzter erfolgreicher Abruf des Posteingangs (nur vom Abruf selbst gesetzt). */
+  imap_last_success_at: number | null;
   imap_error: string | null;
   created_at: number;
 }

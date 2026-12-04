@@ -267,6 +267,15 @@ CREATE INDEX campaign_leads_ai ON campaign_leads (ai_status);
 CREATE INDEX inbound_ai ON inbound (ai_status);
 `,
   },
+  {
+    // Zeitpunkt des letzten erfolgreichen Abrufs – nur der Abruf selbst setzt ihn (Nachfass-Mails warten darauf)
+    id: 3,
+    name: "imap_last_success",
+    sql: `
+ALTER TABLE mailboxes ADD COLUMN imap_last_success_at INTEGER;
+UPDATE mailboxes SET imap_last_success_at = imap_last_poll_at WHERE imap_error IS NULL;
+`,
+  },
 ];
 
 export function migrate(db: Database.Database): void {
