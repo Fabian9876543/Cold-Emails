@@ -295,7 +295,10 @@ function MailboxCard({ mailbox: m, onEdit }: { mailbox: MailboxDto; onEdit: () =
       )}
       {m.imapError && (
         <Alert mt="md" color="orange" variant="light" icon={<IconAlertTriangle size={18} />} title="Posteingang nicht erreichbar">
-          <Text size="sm">{m.imapError} Antworten und Bounces werden erst wieder erkannt, wenn das behoben ist.</Text>
+          <Text size="sm">
+            {m.imapError} Antworten und Bounces werden erst wieder erkannt, wenn das behoben ist. Nachfass-Mails von diesem Postfach pausieren so lange,
+            Erstkontakte laufen weiter.
+          </Text>
         </Alert>
       )}
 

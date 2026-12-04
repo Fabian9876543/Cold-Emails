@@ -22,7 +22,7 @@ export function registerDashboardRoutes(app: FastifyInstance, ctx: AppContext): 
     const mailboxDtos = mailboxes.map((m) => {
       const problem = m.status === "error" ? m.last_error : m.imap_error;
       if (m.status === "error") warnings.push({ level: "error", message: `Postfach ${m.email}: ${m.last_error ?? "Fehler"}`, link: "/postfaecher" });
-      else if (m.imap_error) warnings.push({ level: "warn", message: `Posteingang ${m.email} nicht erreichbar – Antworten werden nicht erkannt.`, link: "/postfaecher" });
+      else if (m.imap_error) warnings.push({ level: "warn", message: `Posteingang ${m.email} nicht erreichbar – Antworten werden nicht erkannt, Nachfass-Mails pausieren.`, link: "/postfaecher" });
       return { id: m.id, email: m.email, sentToday: sentToday(db, m.id, now, tz), effectiveLimit: effectiveDailyLimit(m, now, tz), status: m.status, problem };
     });
     for (const d of domains) {

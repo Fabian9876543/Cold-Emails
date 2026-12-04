@@ -142,6 +142,7 @@ export function registerMailboxRoutes(app: FastifyInstance, ctx: AppContext): vo
       imap_uidvalidity: null,
       imap_last_uid: 0,
       imap_last_poll_at: null,
+      imap_last_success_at: null,
       imap_error: null,
       created_at: now,
     };

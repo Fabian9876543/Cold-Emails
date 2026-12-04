@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { addTestMailbox, createTestEnv, fakeDns, type TestEnv } from "../helpers";
-import { recoverInterruptedSends, runSendTick } from "../../src/server/worker/sender";
-import type { CampaignDto, CampaignLeadDto, Paged, PreflightDto, PreviewDto } from "../../src/shared/types";
+import { addTestMailbox, createTestEnv, fakeDns, tick, type TestEnv } from "../helpers";
+import { INBOX_FRESH_MS, inboxReadyForFollowUps, recoverInterruptedSends, runSendTick } from "../../src/server/worker/sender";
+import { runInboxPoll } from "../../src/server/worker/inboxPoller";
+import { startWorker } from "../../src/server/worker";
+import * as mails from "../fixtures/mails";
+import type { CampaignDto, CampaignLeadDto, DashboardDto, Paged, PreflightDto, PreviewDto } from "../../src/shared/types";
 
 const GOOD_DNS = fakeDns({
   txt: {
@@ -80,11 +83,11 @@ describe("Kampagnenlauf", () => {
     const gaps = env.mail.sent.slice(1).map((s, i) => (s.mail.date!.getTime() - env.mail.sent[i]!.mail.date!.getTime()) / 60_000);
     gaps.forEach((g) => expect(g).toBeGreaterThanOrEqual(2));
 
-    // Drei Tage später: Follow-ups als Antwort im selben Thread
+    // Drei Tage später: Follow-ups als Antwort im selben Thread (der Worker prüft vorher den Posteingang)
     env.clock.advance(3 * DAY);
     for (let i = 0; i < 60 && env.mail.sent.length < 6; i++) {
       env.clock.advance(20 * 60_000);
-      await runSendTick(env.ctx);
+      await tick(env);
     }
     expect(env.mail.sent).toHaveLength(6);
     const followUp = env.mail.sent.find((s, i) => i >= 3 && s.mail.to.address === "julia@becker.de")!.mail;
@@ -230,6 +233,171 @@ describe("Kampagnenlauf", () => {
   });
 });
 
+const statusOf = (env: TestEnv, email: string) =>
+  (env.ctx.db.prepare("SELECT cl.status FROM campaign_leads cl JOIN leads l ON l.id = cl.lead_id WHERE l.email = ?").get(email) as { status: string }).status;
+
+async function addLeadToCampaign(env: TestEnv, campaignId: number, email: string, firstName: string, company: string) {
+  const now = env.clock.now();
+  const id = Number(
+    env.ctx.db.prepare("INSERT INTO leads (email, first_name, company, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(email, firstName, company, now, now).lastInsertRowid,
+  );
+  const res = await env.api<{ added: number }>("POST", `/api/campaigns/${campaignId}/leads`, { leadIds: [id] });
+  expect(res.body.added).toBe(1);
+}
+
+/** Macht die Nachfass-Mail an `email` jetzt fällig (geplant wird sie sonst zufällig im Versandfenster des Zieltags). */
+function makeFollowUpDue(env: TestEnv, email: string) {
+  const res = env.ctx.db
+    .prepare("UPDATE campaign_leads SET next_send_at = ? WHERE status = 'active' AND next_step = 2 AND lead_id = (SELECT id FROM leads WHERE email = ?)")
+    .run(env.clock.now(), email);
+  expect(res.changes).toBe(1);
+}
+
+describe("Nachfass-Mails warten auf den Posteingang", () => {
+  it("lässt Nachfass-Mails nur nach einem frischen, erfolgreichen Abruf zu", () => {
+    const now = Date.UTC(2025, 2, 7, 9, 0);
+    const fresh = { imap_enabled: 1, imap_error: null, imap_last_success_at: now - 4 * 60_000 };
+    expect(inboxReadyForFollowUps(fresh, now)).toBe(true);
+    expect(inboxReadyForFollowUps({ ...fresh, imap_last_success_at: now - INBOX_FRESH_MS - 1 }, now)).toBe(false);
+    expect(inboxReadyForFollowUps({ ...fresh, imap_last_success_at: null }, now)).toBe(false);
+    expect(inboxReadyForFollowUps({ ...fresh, imap_error: "Zeitüberschreitung" }, now)).toBe(false);
+    // Der Abruf muss nach dem Start des Workers begonnen haben
+    expect(inboxReadyForFollowUps(fresh, now, now - 60_000)).toBe(false);
+    expect(inboxReadyForFollowUps(fresh, now, now - 5 * 60_000)).toBe(true);
+    // Ohne IMAP-Abruf gibt es nichts abzuwarten
+    expect(inboxReadyForFollowUps({ imap_enabled: 0, imap_error: "alt", imap_last_success_at: null }, now, now)).toBe(true);
+  });
+
+  it("hält die Nachfass-Mail zurück, solange der Posteingang nicht geprüft ist – Erstkontakte laufen weiter", async () => {
+    const env = await createTestEnv({ dns: GOOD_DNS });
+    const { campaign, mailboxId } = await setupCampaign(env, { leads: ["julia@becker.de;Julia;Becker GmbH"] });
+    await env.api("POST", `/api/campaigns/${campaign.id}/start`, {});
+    env.clock.advance(25 * 60_000);
+    await tick(env);
+    expect(env.mail.sent.map((s) => s.mail.to.address)).toEqual(["julia@becker.de"]);
+
+    // Drei Tage später ist Julias Nachfass-Mail fällig, und Tom kommt neu in die Kampagne
+    env.clock.advance(3 * DAY + HOUR);
+    makeFollowUpDue(env, "julia@becker.de");
+    await addLeadToCampaign(env, campaign.id, "tom@werk.de", "Tom", "Werk AG");
+
+    // Der letzte Abruf ist Tage alt: Tom bekommt seinen Erstkontakt, Julia noch keine Nachfass-Mail
+    for (let i = 0; i < 4; i++) {
+      env.clock.advance(20 * 60_000);
+      await runSendTick(env.ctx);
+    }
+    expect(env.mail.sent.map((s) => s.mail.to.address)).toEqual(["julia@becker.de", "tom@werk.de"]);
+
+    // Posteingang nicht erreichbar: weiterhin keine Nachfass-Mail
+    env.inbox.fetchError = Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" });
+    for (let i = 0; i < 3; i++) {
+      env.clock.advance(20 * 60_000);
+      await tick(env);
+    }
+    expect(env.mail.sent).toHaveLength(2);
+    const mb = env.ctx.db.prepare("SELECT imap_error FROM mailboxes WHERE id = ?").get(mailboxId) as { imap_error: string | null };
+    expect(mb.imap_error).toBeTruthy();
+    expect(statusOf(env, "julia@becker.de")).toBe("active");
+
+    // Postfach neu gespeichert (z. B. nach neuem Passwort): Der Fehler ist weg, abgerufen wurde aber noch nicht
+    env.clock.advance(60_000);
+    expect((await env.api("PATCH", `/api/mailboxes/${mailboxId}`, { status: "active" })).status).toBe(200);
+    expect(env.ctx.db.prepare("SELECT imap_error FROM mailboxes WHERE id = ?").get(mailboxId)).toEqual({ imap_error: null });
+    await runSendTick(env.ctx);
+    expect(env.mail.sent).toHaveLength(2);
+
+    // Wieder erreichbar: erst prüfen, dann nachfassen
+    env.inbox.fetchError = null;
+    for (let i = 0; i < 3 && env.mail.sent.length < 3; i++) {
+      env.clock.advance(20 * 60_000);
+      await tick(env);
+    }
+    expect(env.mail.sent).toHaveLength(3);
+    const followUp = env.mail.sent[2]!.mail;
+    expect(followUp.to.address).toBe("julia@becker.de");
+    expect(followUp.subject).toBe("Re: Frage zu Becker GmbH");
+    expect(followUp.inReplyTo).toBe(env.mail.sent[0]!.mail.messageId);
+  });
+
+  it("wartet nicht, wenn für das Postfach kein Posteingang abgerufen wird", async () => {
+    const env = await createTestEnv({ dns: GOOD_DNS });
+    const { campaign, mailboxId } = await setupCampaign(env, { leads: ["julia@becker.de;Julia;Becker GmbH"] });
+    env.ctx.db.prepare("UPDATE mailboxes SET imap_enabled = 0 WHERE id = ?").run(mailboxId);
+    await env.api("POST", `/api/campaigns/${campaign.id}/start`, {});
+    env.clock.advance(25 * 60_000);
+    await runSendTick(env.ctx);
+    env.clock.advance(3 * DAY + HOUR);
+    makeFollowUpDue(env, "julia@becker.de");
+    await runSendTick(env.ctx);
+    expect(env.mail.sent.map((s) => s.mail.subject)).toEqual(["Frage zu Becker GmbH", "Re: Frage zu Becker GmbH"]);
+  });
+});
+
+describe("Start des Workers", () => {
+  // Lange Intervalle: Im Test läuft nur der Start-Abruf und der erste Versand-Durchlauf.
+  const QUIET = { sendIntervalMs: HOUR, inboxIntervalMs: HOUR, aiIntervalMs: HOUR, housekeepingIntervalMs: HOUR };
+
+  /** Erstkontakt an Julia; drei Tage später wird die Plattform kurz neu gestartet (letzter Abruf vor 5 Minuten). */
+  async function beforeRestart() {
+    const env = await createTestEnv({ dns: GOOD_DNS });
+    const { campaign, mailboxId } = await setupCampaign(env, { leads: ["julia@becker.de;Julia;Becker GmbH"] });
+    await env.api("POST", `/api/campaigns/${campaign.id}/start`, {});
+    env.clock.advance(25 * 60_000);
+    await tick(env);
+    expect(env.mail.sent).toHaveLength(1);
+    env.clock.advance(3 * DAY + HOUR);
+    makeFollowUpDue(env, "julia@becker.de");
+    await runInboxPoll(env.ctx, { force: true }); // letzter Abruf vor dem Herunterfahren
+    env.clock.advance(5 * 60_000);
+    return { env, campaignId: campaign.id, mailboxId };
+  }
+
+  it("verarbeitet Antworten aus der Zeit, in der die Plattform aus war, vor fälligen Nachfass-Mails", async () => {
+    const { env, mailboxId } = await beforeRestart();
+    env.inbox.push(mailboxId, mails.humanReply("julia@becker.de", env.mail.sent[0]!.mail.messageId));
+    const worker = startWorker(env.ctx, QUIET);
+    await worker.ready;
+    await worker.stop();
+    expect(statusOf(env, "julia@becker.de")).toBe("replied");
+    expect(env.mail.sent).toHaveLength(1);
+  });
+
+  it("schickt ohne Antwort die fällige Nachfass-Mail gleich nach dem Abruf", async () => {
+    const { env } = await beforeRestart();
+    const worker = startWorker(env.ctx, QUIET);
+    await worker.ready;
+    await worker.stop();
+    expect(env.mail.sent.map((s) => s.mail.subject)).toEqual(["Frage zu Becker GmbH", "Re: Frage zu Becker GmbH"]);
+  });
+
+  it("startet den Versand auch bei hängendem Posteingang – Nachfass-Mails warten auf den ersten Abruf", async () => {
+    const { env, campaignId } = await beforeRestart();
+    await addLeadToCampaign(env, campaignId, "tom@werk.de", "Tom", "Werk AG");
+    let release!: () => void;
+    env.inbox.blockFetch = new Promise<void>((resolve) => (release = resolve));
+    const worker = startWorker(env.ctx, { ...QUIET, initialSyncTimeoutMs: 50 });
+    await worker.ready;
+    // Erstkontakt an Tom ist raus, Julias Nachfass-Mail wartet – obwohl der letzte Abruf erst 5 Minuten her ist
+    expect(env.mail.sent.map((s) => s.mail.to.address)).toEqual(["julia@becker.de", "tom@werk.de"]);
+    env.inbox.blockFetch = null;
+    release();
+    await worker.stop();
+  });
+
+  it("lässt sich schon während des ersten Abrufs sauber stoppen – ohne zu versenden", async () => {
+    const { env } = await beforeRestart();
+    let release!: () => void;
+    env.inbox.blockFetch = new Promise<void>((resolve) => (release = resolve));
+    const worker = startWorker(env.ctx, QUIET);
+    const stopping = worker.stop();
+    env.inbox.blockFetch = null;
+    release();
+    await stopping;
+    await worker.ready;
+    expect(env.mail.sent).toHaveLength(1); // nur der Erstkontakt von vor dem Neustart
+  });
+});
+
 describe("Startprüfung", () => {
   it("blockiert ohne SPF/DKIM, außer bei bewusstem Übergehen", async () => {
     const env = await createTestEnv({ dns: fakeDns() });
@@ -239,6 +407,19 @@ describe("Startprüfung", () => {
     expect(pf.blocking.map((b) => b.code)).toContain("dns");
     const start = await env.api<{ ok: boolean }>("POST", `/api/campaigns/${campaign.id}/start`, { ignoreDns: true });
     expect(start.body.ok).toBe(true);
+  });
+
+  it("warnt, wenn der Posteingang eines Postfachs nicht erreichbar ist", async () => {
+    const env = await createTestEnv({ dns: GOOD_DNS });
+    const { campaign, mailboxId } = await setupCampaign(env);
+    env.ctx.db.prepare("UPDATE mailboxes SET imap_error = 'Zeitüberschreitung beim Verbinden.' WHERE id = ?").run(mailboxId);
+    const pf = (await env.api<PreflightDto>("GET", `/api/campaigns/${campaign.id}/preflight`)).body;
+    expect(pf.blocking).toEqual([]);
+    expect(pf.warnings.find((w) => w.code === "imap")?.message).toBe(
+      "Posteingang von max@absender.de ist nicht erreichbar: Antworten und Bounces werden nicht erkannt. Nachfass-Mails von diesem Postfach pausieren, bis das behoben ist.",
+    );
+    const dash = (await env.api<DashboardDto>("GET", "/api/dashboard")).body;
+    expect(dash.warnings.map((w) => w.message)).toContain("Posteingang max@absender.de nicht erreichbar – Antworten werden nicht erkannt, Nachfass-Mails pausieren.");
   });
 
   it("meldet unbekannte Platzhalter und schätzt die Dauer", async () => {

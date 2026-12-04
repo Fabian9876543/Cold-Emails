@@ -45,8 +45,8 @@ export async function pollMailbox(ctx: AppContext, mb: MailboxRow): Promise<numb
     }
   }
   ctx.db
-    .prepare("UPDATE mailboxes SET imap_uidvalidity = ?, imap_last_uid = ?, imap_last_poll_at = ?, imap_error = NULL WHERE id = ?")
-    .run(result.uidValidity, result.lastUid, now, mb.id);
+    .prepare("UPDATE mailboxes SET imap_uidvalidity = ?, imap_last_uid = ?, imap_last_poll_at = ?, imap_last_success_at = ?, imap_error = NULL WHERE id = ?")
+    .run(result.uidValidity, result.lastUid, now, now, mb.id);
   return processed;
 }
 

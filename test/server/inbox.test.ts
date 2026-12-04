@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addTestMailbox, createTestEnv, fakeDns, type TestEnv } from "../helpers";
+import { addTestMailbox, createTestEnv, fakeDns, tick, type TestEnv } from "../helpers";
 import { runSendTick } from "../../src/server/worker/sender";
 import { runInboxPoll } from "../../src/server/worker/inboxPoller";
 import { analyzeInbound, findReturnDate } from "../../src/server/worker/inboundClassify";
@@ -117,7 +117,7 @@ describe("Posteingang verarbeiten", () => {
     env.clock.advance(6 * 86_400_000);
     for (let i = 0; i < 40; i++) {
       env.clock.advance(20 * 60_000);
-      await runSendTick(env.ctx);
+      await tick(env);
     }
     expect(env.mail.sent.filter((s) => s.mail.to.address === "julia@becker-logistik.de")).toHaveLength(1);
     expect(env.mail.sent.filter((s) => s.mail.to.address === "tom@werk.de")).toHaveLength(2);

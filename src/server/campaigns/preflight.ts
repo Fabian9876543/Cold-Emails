@@ -42,6 +42,10 @@ export async function runPreflight(ctx: AppContext, campaign: CampaignRow, opts:
   else {
     for (const m of mailboxes.filter((x) => x.status !== "active")) warnings.push({ code: "mailbox_inactive", message: `Postfach ${m.email} ist ${m.status === "error" ? "fehlerhaft" : "pausiert"} und versendet nicht.` });
   }
+  for (const m of mailboxes.filter((x) => x.imap_enabled && x.imap_error)) {
+    const followUps = steps.length > 1 ? " Nachfass-Mails von diesem Postfach pausieren, bis das behoben ist." : "";
+    warnings.push({ code: "imap", message: `Posteingang von ${m.email} ist nicht erreichbar: Antworten und Bounces werden nicht erkannt.${followUps}` });
+  }
 
   // DNS je Domain
   const domains = [...new Set(mailboxes.map((m) => mailboxDomain(m.email)))];

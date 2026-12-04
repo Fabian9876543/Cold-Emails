@@ -23,6 +23,31 @@ import { extractPlaceholders, usesPlaceholder } from "../../shared/template";
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAY_MS = 30 * 60 * 1000;
 
+/** So frisch muss der letzte erfolgreiche Abruf eines Posteingangs sein, damit von dort Nachfass-Mails rausgehen. */
+export const INBOX_FRESH_MS = 10 * 60 * 1000;
+
+/**
+ * Darf dieses Postfach jetzt Nachfass-Mails senden? Nur, wenn sein Posteingang kürzlich erfolgreich abgerufen wurde –
+ * sonst ginge womöglich eine Nachfass-Mail an jemanden, dessen Antwort noch ungelesen im Posteingang liegt
+ * (z. B. nach einem Neustart oder solange IMAP nicht erreichbar ist). Ohne IMAP-Abruf gibt es nichts abzuwarten.
+ * Maßgeblich ist der letzte *erfolgreiche* Abruf: Ein gelöschter Fehler (z. B. nach neuem Passwort) genügt nicht.
+ * `checkedSince`: Der Abruf muss nach diesem Zeitpunkt begonnen haben (der Worker übergibt seinen Startzeitpunkt).
+ */
+export function inboxReadyForFollowUps(
+  mb: Pick<MailboxRow, "imap_enabled" | "imap_error" | "imap_last_success_at">,
+  now: number,
+  checkedSince = 0,
+): boolean {
+  if (!mb.imap_enabled) return true;
+  if (mb.imap_error !== null || mb.imap_last_success_at === null) return false;
+  return mb.imap_last_success_at >= checkedSince && now - mb.imap_last_success_at <= INBOX_FRESH_MS;
+}
+
+export interface SendTickOptions {
+  /** Nachfass-Mails nur von Postfächern, deren Posteingang seit diesem Zeitpunkt erfolgreich geprüft wurde. */
+  inboxCheckedSince?: number;
+}
+
 interface MailboxState {
   row: MailboxRow;
   remaining: number;
@@ -88,8 +113,9 @@ function usable(s: MailboxState | undefined, now: number, busy: Set<number>): s 
   return !busy.has(s.row.id) && s.remaining > 0 && s.availableAt <= now;
 }
 
-export async function runSendTick(ctx: AppContext): Promise<TickResult> {
+export async function runSendTick(ctx: AppContext, opts: SendTickOptions = {}): Promise<TickResult> {
   const result: TickResult = { sent: 0, failed: 0, skipped: 0 };
+  const checkedSince = opts.inboxCheckedSince ?? 0;
   const settings = getSettings(ctx.db);
   const campaigns = ctx.db.prepare("SELECT * FROM campaigns WHERE status = 'active' ORDER BY id").all() as CampaignRow[];
   const busy = new Set<number>();
@@ -114,11 +140,17 @@ export async function runSendTick(ctx: AppContext): Promise<TickResult> {
 
     // Erstkontakte warten auf freigegebene KI-Einstiege (sofern die Vorlage sie nutzt)
     const aiGate = campaignNeedsAi(campaign, steps) ? `AND (cl.next_step > 1 OR cl.ai_status IN (${allowedAiStatuses(campaign, steps)}))` : "";
+    // Nachfass-Mails warten, bis ihr Posteingang frisch geprüft ist. Schon in der Abfrage aussortieren,
+    // damit zurückgehaltene Nachfass-Mails die Erstkontakte nicht aus der Kandidatenliste verdrängen.
+    const held = (ctx.db.prepare("SELECT * FROM mailboxes").all() as MailboxRow[])
+      .filter((mb) => !inboxReadyForFollowUps(mb, now, checkedSince))
+      .map((mb) => mb.id);
+    const inboxGate = held.length > 0 ? `AND (cl.next_step = 1 OR cl.mailbox_id IS NULL OR cl.mailbox_id NOT IN (${held.join(",")}))` : "";
     const candidates = ctx.db
       .prepare(
         `SELECT cl.* FROM campaign_leads cl
          WHERE cl.campaign_id = ? AND cl.status IN ('queued','active') AND (cl.next_send_at IS NULL OR cl.next_send_at <= ?)
-         ${aiGate}
+         ${aiGate} ${inboxGate}
          ORDER BY CASE WHEN cl.next_step > 1 THEN 0 ELSE 1 END, COALESCE(cl.next_send_at, 0), cl.id
          LIMIT 300`,
       )
@@ -126,16 +158,20 @@ export async function runSendTick(ctx: AppContext): Promise<TickResult> {
 
     for (const cl of candidates) {
       const tickNow = ctx.clock.now();
+      const isFollowUp = cl.next_step > 1;
       let mailboxId: number | null = cl.mailbox_id;
       if (mailboxId !== null) {
         if (!usable(stateFor(mailboxId), tickNow, busy)) continue;
       } else {
-        const options = campaignMailboxes.map(stateFor).filter((s): s is MailboxState => usable(s, tickNow, busy));
+        const options = campaignMailboxes
+          .map(stateFor)
+          .filter((s): s is MailboxState => usable(s, tickNow, busy) && (!isFollowUp || inboxReadyForFollowUps(s.row, tickNow, checkedSince)));
         if (options.length === 0) continue; // Follow-ups mit festem Postfach können noch passen
         options.sort((a, b) => b.remaining - a.remaining || a.row.id - b.row.id);
         mailboxId = options[0]!.row.id;
       }
       const state = stateFor(mailboxId)!;
+      if (isFollowUp && !inboxReadyForFollowUps(state.row, tickNow, checkedSince)) continue;
       const outcome = await sendOne(ctx, campaign, steps, cl, state, settings, w);
       busy.add(mailboxId);
       state.remaining -= outcome === "sent" ? 1 : 0;

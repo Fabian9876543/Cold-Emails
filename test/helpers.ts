@@ -10,6 +10,8 @@ import type { MailboxRow } from "../src/server/mail/mailboxes";
 import type { DnsResolver } from "../src/server/deliverability/dns";
 import type { AiGateway } from "../src/server/ai/client";
 import { buildApp } from "../src/server/app";
+import { runSendTick, type TickResult } from "../src/server/worker/sender";
+import { runInboxPoll } from "../src/server/worker/inboxPoller";
 
 export const TEST_PASSWORD = "test-passwort-123";
 
@@ -50,11 +52,17 @@ export class FakeInbox implements InboxReader {
   /** Neue Rohmails je Postfach-ID. */
   queued = new Map<number, Buffer[]>();
   verifyError: unknown = null;
+  /** Solange gesetzt, schlägt jeder Abruf mit diesem Fehler fehl (Posteingang nicht erreichbar). */
+  fetchError: unknown = null;
+  /** Solange gesetzt, hängt jeder Abruf, bis das Promise erfüllt ist (langsamer Posteingang). */
+  blockFetch: Promise<void> | null = null;
   private uid = 100;
   push(mailboxId: number, raw: string) {
     this.queued.set(mailboxId, [...(this.queued.get(mailboxId) ?? []), Buffer.from(raw)]);
   }
   async fetchNew(mailbox: MailboxRow, cursor: InboxCursor) {
+    if (this.blockFetch) await this.blockFetch;
+    if (this.fetchError) throw this.fetchError;
     if (cursor.uidValidity !== "1") return { uidValidity: "1", lastUid: this.uid, messages: [] };
     const raws = this.queued.get(mailbox.id) ?? [];
     this.queued.set(mailbox.id, []);
@@ -160,6 +168,12 @@ export async function createTestEnv(opts: { now?: number; publicBaseUrl?: string
     return { status: res.statusCode, body: parsed as T };
   };
   return { ctx, clock, mail, inbox, app, cookie, api };
+}
+
+/** Ein Durchlauf wie im echten Worker: fällige Posteingänge abrufen, dann versenden. */
+export async function tick(env: TestEnv): Promise<TickResult> {
+  await runInboxPoll(env.ctx);
+  return runSendTick(env.ctx);
 }
 
 export async function addTestMailbox(env: TestEnv, email = "max@absender.de", extra: Record<string, unknown> = {}) {
